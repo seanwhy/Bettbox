@@ -13,6 +13,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'nodes.dart';
+import 'overlay_status.dart';
 import 'scripts.dart';
 
 const _udpTransportTypes = {
@@ -21,6 +22,7 @@ const _udpTransportTypes = {
   'hysteria2',
   'tuic',
   'shadowquic',
+  ...overlayNodeTypes,
 };
 
 const _unpickableGroups = {'自动选择', managedAnchorGroup};
@@ -209,8 +211,7 @@ class EditNodeView extends ConsumerStatefulWidget {
 }
 
 class EditNodeViewState extends ConsumerState<EditNodeView> {
-  late List<ProxyNode> _nodes = widget.node == null ? const [] : [widget.node!];
-  ProxyNode? get _node => _nodes.length == 1 ? _nodes.first : null;
+  late List<ProxyNode> _nodes = [?widget.node];
   late final ProxyNode _initial =
       widget.node ?? const ProxyNode(id: '', proxy: {});
   late NodeRole _role = _initial.role;
@@ -253,10 +254,13 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
     return profile == null || profile.isManaged ? _managed : _binding;
   }
 
+  ProxyNode? get _node => _nodes.length == 1 ? _nodes.first : null;
+
   String? get _udpCheckFront {
-    if (_nodes.isEmpty ||
-        _role != NodeRole.landing ||
-        !_nodes.any((n) => _udpTransportTypes.contains(n.type.toLowerCase()))) {
+    if (_role != NodeRole.landing ||
+        !_nodes.any(
+          (node) => _udpTransportTypes.contains(node.type.toLowerCase()),
+        )) {
       return null;
     }
     return _currentBinding?.front;
@@ -279,34 +283,39 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
   }
 
   Future<void> _loadManaged() async {
-    final names = [for (final item in _nodes) item.name];
-    final singleName = names.length == 1 ? names.first : null;
+    final name = _node?.name;
     final props = ref.read(managedSettingProvider);
-    final catalog = (await ManagedScript.catalog()).catalog;
-    final script = await ManagedScript.script(
-      props.copyWith(routes: const [], order: const []),
-      nodeNames: names,
-    );
+    final (catalogIndex, script) = await (
+      ManagedScript.catalog(),
+      ManagedScript.optionsScript(props),
+    ).wait;
+    final catalog = catalogIndex.catalog;
     final data = await JavaScriptRuntimeManager.extractScriptOptions(script);
     final (:options, icons: _, :policyGroupOptions) = processScriptOptions(
       data,
       script,
     );
-    if (!mounted ||
-        _nodes.length != names.length ||
-        (singleName != null && _node?.name != singleName)) {
-      return;
-    }
+    if (!mounted || _node?.name != name) return;
     final minimal = options['极简国内外分流模式'] == true;
     final regions = minimal
         ? const <String>[]
         : managedRegions(catalog, props.regions, props.customRegions);
-    final nodeRegions = data['nodeRegions'];
-    final matched = singleName != null &&
-            nodeRegions is Map &&
-            nodeRegions[singleName] is List
-        ? (nodeRegions[singleName] as List).whereType<String>().toSet()
-        : const <String>{};
+    var matched = const <String>{};
+    if (!minimal && regions.isNotEmpty && name != null && name.isNotEmpty) {
+      final nodeScript = await ManagedScript.script(
+        props.copyWith(routes: const [], order: const []),
+        nodeNames: [name],
+      );
+      final nodeData = await JavaScriptRuntimeManager.extractScriptOptions(
+        nodeScript,
+        cache: false,
+      );
+      if (!mounted || _node?.name != name) return;
+      final nodeRegions = nodeData['nodeRegions'];
+      if (nodeRegions is Map && nodeRegions[name] is List) {
+        matched = (nodeRegions[name] as List).whereType<String>().toSet();
+      }
+    }
     final services = minimal
         ? const <String>{}
         : {
@@ -341,11 +350,16 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
   void handleSave() {
     if (_nodes.isEmpty) return;
     final profile = ref.read(currentProfileProvider);
-    final existingNodes = ref.read(nodesProvider);
+    final nodes = ref.read(nodesProvider);
     final notifier = ref.read(nodesProvider.notifier);
-
-    ProxyNode applyConfig(ProxyNode source) {
-      final bindings = {...source.bindings};
+    final added = <ProxyNode>[];
+    for (final node in _nodes) {
+      final saved = nodes.any((item) => item.id == node.id);
+      final latest = nodes.firstWhere(
+        (item) => item.id == node.id,
+        orElse: () => node,
+      );
+      final bindings = {...latest.bindings};
       if (profile != null && !profile.isManaged) {
         if (_binding case final binding?) {
           bindings[profile.id] = binding;
@@ -353,30 +367,19 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
           bindings.remove(profile.id);
         }
       }
-      return source.copyWith(
+      final updated = latest.copyWith(
         role: _role,
         managedEnable: _managedEnable,
         managed: _managed,
         bindings: bindings,
       );
-    }
-
-    if (_nodes.length == 1) {
-      final node = _nodes.first;
-      final saved = existingNodes.any((item) => item.id == node.id);
-      final latest = existingNodes.firstWhere(
-        (item) => item.id == node.id,
-        orElse: () => node,
-      );
-      final updated = applyConfig(latest);
       if (saved) {
         notifier.setNode(updated);
       } else {
-        notifier.add([updated]);
+        added.add(updated);
       }
-    } else {
-      notifier.add([for (final item in _nodes) applyConfig(item)]);
     }
+    if (added.isNotEmpty) notifier.add(added);
     Navigator.of(context).pop();
   }
 
@@ -395,9 +398,13 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
       _nodes = result.nodes;
       _tested = false;
       _delay = null;
+      if (result.nodes.every((node) => node.isOverlay)) {
+        _role = NodeRole.regular;
+        _managed = const NodeBinding(groups: [managedManualGroup]);
+      }
     });
     unawaited(_loadManaged());
-    widget.ready.value = _nodes.isNotEmpty;
+    widget.ready.value = true;
   }
 
   void _handleRemoveBatchNode(String id) {
@@ -410,7 +417,6 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
       _delay = null;
     });
     widget.ready.value = _nodes.isNotEmpty;
-    unawaited(_loadManaged());
   }
 
   void _handleEdit(ProxyNode current) {
@@ -419,6 +425,9 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
       EditorPage(
         title: current.name,
         content: nodeToYaml(current.proxy),
+        onHelp: current.isOverlay
+            ? () => showOverlayHelp(current.type.toLowerCase())
+            : null,
         onSave: (editorContext, _, content) async {
           final node = await globalState.appController.safeRun(
             () => globalState.appController.updateNodeProxy(current, content),
@@ -468,7 +477,7 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
     final front = await showFrontPicker(
       selected: _binding?.front ?? '',
       groups: ref.read(currentGroupsStateProvider).value,
-      excluded: {for (final item in _nodes) item.name},
+      excluded: {for (final node in _nodes) node.name},
     );
     final binding = _binding;
     if (front == null || binding == null || !mounted) return;
@@ -634,7 +643,7 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
         ),
       );
     }
-    final node = _nodes.first;
+    final node = _node!;
     return CommonCard(
       type: CommonCardType.filled,
       child: Column(
@@ -642,17 +651,24 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
         children: [
           ListItem(
             title: EmojiText(node.name),
-            subtitle: Text(node.typeLabel),
+            subtitle: node.isSupported
+                ? Text(node.typeLabel)
+                : Text(
+                    '${node.typeLabel} · ${appLocalizations.overlayUnsupported}',
+                    style: TextStyle(color: context.colorScheme.error),
+                  ),
             trailing: const AppIcon(Icons.edit_outlined),
             onTap: () => _handleEdit(node),
           ),
-          _buildDivider(),
-          ListItem(
-            title: Text(appLocalizations.connectivityTest),
-            subtitle: Text(appLocalizations.connectivityTestDesc),
-            trailing: _buildTestResult(),
-            onTap: () => _handleTest(node),
-          ),
+          if (!node.isOverlay) ...[
+            _buildDivider(),
+            ListItem(
+              title: Text(appLocalizations.connectivityTest),
+              subtitle: Text(appLocalizations.connectivityTestDesc),
+              trailing: _buildTestResult(),
+              onTap: () => _handleTest(node),
+            ),
+          ],
         ],
       ),
     );
@@ -782,6 +798,8 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
         padding: EdgeInsets.fromLTRB(16, 12 + rise, 16, 24),
         children: [
           _buildNode(),
+          if (_node case final node? when node.isOverlay && node.isSupported)
+            OverlayStatusView(key: ValueKey(node.id), id: node.id),
           ListHeader(
             title: appLocalizations.nodeRole,
             padding: const EdgeInsets.fromLTRB(8, 20, 8, 8),

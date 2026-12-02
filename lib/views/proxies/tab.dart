@@ -6,6 +6,7 @@ import 'package:why_box/models/config.dart';
 import 'package:why_box/providers/providers.dart';
 import 'package:why_box/state.dart';
 import 'package:why_box/widgets/widgets.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_spinkit/flutter_spinkit.dart';
@@ -72,6 +73,28 @@ class ProxiesTabViewState extends ConsumerState<ProxiesTabView>
   void scrollToGroupSelected() {
     final currentGroupName = globalState.appController.getCurrentGroupName();
     _keyMap[currentGroupName]?.currentState?.scrollToSelected();
+  }
+
+  VoidCallback? groupLocator(String groupName) {
+    final index = ref
+        .read(proxiesTabStateProvider)
+        .groups
+        .indexWhere((group) => group.name == groupName);
+    if (index == -1) return null;
+    return () => _locateGroup(groupName, index);
+  }
+
+  Future<void> _locateGroup(String groupName, int index) async {
+    final controller = _tabController;
+    if (controller == null || index >= controller.length) return;
+    controller.animateTo(index);
+    globalState.appController.updateCurrentGroupName(groupName);
+    await Future<void>.delayed(kTabScrollDuration);
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _keyMap[groupName]?.currentState?.scrollToSelected();
+    });
   }
 
   Future<void> delayTestCurrentGroup() async {
@@ -441,7 +464,7 @@ class _ProxyGroupViewState extends ConsumerState<ProxyGroupView> {
   }
 
   void scrollToSelected() {
-    if (_controller.position.maxScrollExtent == 0) {
+    if (!_controller.hasClients || _controller.position.maxScrollExtent == 0) {
       return;
     }
     _controller.animateTo(
