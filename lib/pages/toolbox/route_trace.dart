@@ -1,5 +1,6 @@
 import 'package:why_box/clash/clash.dart';
 import 'package:why_box/common/common.dart';
+import 'package:why_box/enum/enum.dart';
 import 'package:why_box/models/models.dart';
 import 'package:why_box/providers/providers.dart';
 import 'package:why_box/widgets/widgets.dart';
@@ -30,7 +31,7 @@ class _RouteTracePageState extends ConsumerState<RouteTracePage>
   static int _lastPort = 443;
 
   @override
-  String get historyKey => 'route';
+  ToolHistoryKey get historyKey => ToolHistoryKey.route;
 
   final _controller = TextEditingController();
   late String _network = switch (widget.initialNetwork?.toLowerCase()) {
@@ -119,9 +120,11 @@ class _RouteTracePageState extends ConsumerState<RouteTracePage>
                 const SizedBox(width: 12),
                 SizedBox(
                   width: 96,
-                  child: ToolTvField(
-                    controller: _portController,
-                    child: TextField(
+                  child: TvTextField(
+                    builder: (tv) => TextField(
+                      focusNode: tv.focusNode,
+                      readOnly: tv.readOnly,
+                      showCursor: tv.showCursor,
                       controller: _portController,
                       keyboardType: TextInputType.number,
                       decoration: InputDecoration(

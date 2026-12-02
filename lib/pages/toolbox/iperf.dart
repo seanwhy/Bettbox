@@ -179,7 +179,7 @@ class _IperfPageState extends ConsumerState<IperfPage>
   static _IperfMode? _lastMode;
 
   @override
-  String get historyKey => 'iperf';
+  ToolHistoryKey get historyKey => ToolHistoryKey.iperf;
 
   late _IperfMode _mode =
       _lastMode ??
@@ -677,13 +677,14 @@ class _AddressField extends StatelessWidget {
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: ToolTvField(
-              controller: controller,
-              child: TextField(
+            child: TvTextField(
+              builder: (tv) => TextField(
+                focusNode: tv.focusNode,
+                readOnly: tv.readOnly,
+                showCursor: tv.showCursor,
                 controller: controller,
                 enabled: enabled,
                 autocorrect: false,
-                enableSuggestions: false,
                 keyboardType: TextInputType.url,
                 textInputAction: TextInputAction.go,
                 onSubmitted: (_) => onSubmitted(),

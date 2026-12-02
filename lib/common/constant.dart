@@ -47,6 +47,7 @@ const configKey = 'config';
 const customSidebarIconKey = 'custom_sidebar_icon';
 const customDashboardTitleKey = 'custom_dashboard_title';
 const lastManagedScriptVersionKey = 'last_managed_script_version';
+const scriptCacheVersion = 1;
 const restartAutoStartKey = 'restart_auto_start';
 const double dialogCommonWidth = 300;
 const repository = 'seanwhy/Bettbox';
@@ -132,11 +133,7 @@ const profilesStoreKey = PageStorageKey<String>('profiles');
 const defaultPrimaryColor = 0xFF00897B;
 
 const maxLength = 1024;
-const maxLogLength = 512;
-
-final mainIsolate = 'WhyBoxMainIsolate';
-
-final serviceIsolate = 'WhyBoxServiceIsolate';
+const maxLogLength = 1024;
 
 const defaultPrimaryColors = [
   0xFF1E293B,

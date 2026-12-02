@@ -81,6 +81,7 @@ class GlobalState {
   Timer? _backgroundCoreGcTimer;
   Timer? _backgroundCleanupTimer;
   final Lock _scriptEvaluateLock = Lock();
+  int _relayStamp = 0;
   bool isInit = false;
 
   bool get hasMediaUnlockWidget {
@@ -129,6 +130,7 @@ class GlobalState {
   set appController(AppController appController) {
     _appController = appController;
     isInit = true;
+    commonPrint.flush();
   }
 
   GlobalState._internal();
@@ -209,7 +211,7 @@ class GlobalState {
         return digest.toString();
       });
     } catch (e) {
-      commonPrint.warn('Failed to calculate core SHA256: $e');
+      commonPrint.warn('Core hash failed: $e');
       return null;
     }
   }
@@ -229,7 +231,7 @@ class GlobalState {
       system.isAndroid
           ? app.isAndroidTV().then((value) => _isAndroidTV = value)
           : Future<void>.value(),
-      ManagedScript.loadBundledVersion(),
+      ManagedScript.loadBundledDigest(),
       preferences.getConfig(deferBackup: deferBackup),
     ).wait;
     config =
@@ -366,10 +368,10 @@ class GlobalState {
     _backgroundCoreGcTimer = null;
     _backgroundCleanupTimer?.cancel();
     _backgroundCleanupTimer = null;
-    _syncVpnState();
+    syncVpnState();
   }
 
-  Future<void> _syncVpnState() async {
+  Future<void> syncVpnState() async {
     if (!system.isAndroid) return;
     try {
       final actuallyRunning = await service?.getStatus() ?? false;
@@ -382,7 +384,7 @@ class GlobalState {
         appController.updateTraffic,
       ]);
     } catch (e) {
-      commonPrint.warn('Sync VPN state error: $e');
+      commonPrint.warn('Sync VPN state failed: $e');
     }
   }
 
@@ -407,7 +409,7 @@ class GlobalState {
       if (!backgroundMode.value) {
         return;
       }
-      _checkAndRunBackgroundCoreGc();
+      unawaited(_checkAndRunBackgroundCoreGc());
     });
 
     _backgroundCleanupTimer?.cancel();
@@ -424,11 +426,13 @@ class GlobalState {
   }
 
   Future<void> _checkAndRunBackgroundCoreGc() async {
-    if (!backgroundMode.value) return;
+    if (!backgroundMode.value || !isInit) {
+      return;
+    }
     try {
       await clashCore.requestGc(
         forceFreeOSMemory: true,
-        purge: system.isAndroid,
+        purge: !system.isWindows,
       );
     } catch (e) {
       commonPrint.debug('Background requestGc ignored: $e');
@@ -459,11 +463,7 @@ class GlobalState {
     bool includeVpnService = true,
   ]) async {
     startTime ??= DateTime.now();
-    if (system.isAndroid && isService) {
-      await clashLibHandler?.startListener();
-    } else {
-      await clashCore.startListener();
-    }
+    await clashCore.startListener();
     if (includeVpnService) {
       await service?.startVpn();
     }
@@ -500,11 +500,7 @@ class GlobalState {
 
   Future<void> handleStop([bool includeVpnService = true]) async {
     startTime = null;
-    if (system.isAndroid && isService) {
-      await clashLibHandler?.stopListener();
-    } else {
-      await clashCore.stopListener();
-    }
+    await clashCore.stopListener();
     if (!includeVpnService) {
       stopUpdateTasks();
       return;
@@ -701,6 +697,7 @@ class GlobalState {
   Future<SetupParams> buildSetupParams({
     required ClashConfig patchConfig,
     Profile? profile,
+    bool runScript = true,
   }) async {
     final targetProfile = profile ?? config.currentProfile;
     final params = SetupParams(
@@ -713,7 +710,9 @@ class GlobalState {
     return params.copyWith(
       profilePath: await appPath.getProfilePath(targetProfile.id),
       ageSecretKey: targetProfile.ageSecretKey ?? '',
-      scriptedConfig: await _writeScriptedConfig(targetProfile),
+      scriptedConfig: runScript
+          ? await _writeScriptedConfig(targetProfile)
+          : '',
       patch: await buildPatchParams(
         patchConfig: patchConfig,
         profile: targetProfile,
@@ -723,6 +722,10 @@ class GlobalState {
 
   bool _scriptActive(Profile profile) =>
       profile.runsManagedScript || config.scriptProps.scriptOf(profile) != null;
+
+  bool _groupSwitchesIgnored(Profile profile) =>
+      profile.isManaged ||
+      config.scriptProps.findScript(profile.scriptId) != null;
 
   Future<SetupParams?> buildValidateParams(Profile profile) async {
     final currentProfileId = config.currentProfileId;
@@ -738,6 +741,100 @@ class GlobalState {
       ),
       profile: profile,
     );
+  }
+
+  String? _coldStartData;
+
+  Future<String> _coldStartScriptPath({bool pending = false}) async {
+    final relayPath = await appPath.relayPath;
+    final suffix = pending ? '.pending' : '';
+    return '$relayPath${Platform.pathSeparator}cache-coldstart$suffix.json';
+  }
+
+  Future<void> stageColdStartScript(String scriptedConfig) async {
+    if (service == null) return;
+    try {
+      final pending = File(await _coldStartScriptPath(pending: true));
+      if (scriptedConfig.isNotEmpty) {
+        await File(scriptedConfig).copy(pending.path);
+      } else if (await pending.exists()) {
+        await pending.delete();
+      }
+    } catch (e) {
+      commonPrint.warn('Stage cold start script failed: $e', module: 'Service');
+    }
+  }
+
+  Future<void> commitColdStartScript(String profileId) async {
+    if (service == null) return;
+    String? scriptPath = '';
+    try {
+      final pending = File(await _coldStartScriptPath(pending: true));
+      final target = File(await _coldStartScriptPath());
+      if (await pending.exists()) {
+        scriptPath = (await pending.rename(target.path)).path;
+      } else if (await target.exists()) {
+        await target.delete();
+      }
+    } catch (e) {
+      scriptPath = null;
+      commonPrint.warn('Keep cold start script failed: $e', module: 'Service');
+    }
+    await syncColdStart(scriptProfile: profileId, scriptPath: scriptPath);
+  }
+
+  Future<void> syncColdStart({
+    bool runScript = false,
+    String? scriptProfile,
+    String? scriptPath,
+  }) async {
+    final coldStart = service;
+    if (coldStart == null) return;
+    try {
+      final profile = config.currentProfile;
+      var recordProfile = scriptProfile;
+      var recordPath = scriptPath;
+      if (runScript && profile != null) {
+        final scripted = await _writeScriptedConfig(profile);
+        recordProfile = profile.id;
+        recordPath = scripted.isEmpty
+            ? ''
+            : (await File(scripted).rename(await _coldStartScriptPath())).path;
+      }
+      final vpnProps = config.vpnProps;
+      final data = json.encode({
+        'init': InitParams(
+          homeDir: await appPath.homeDirPath,
+          version: await system.version,
+        ),
+        'state': getCoreState(),
+        'profile-id': profile?.id ?? '',
+        'profile-name': profile?.label ?? AppIdentity.productName,
+        'script': profile != null && _scriptActive(profile),
+        'auto-run': config.appSetting.autoRun,
+        'speed-notification': vpnProps.networkSpeedNotification,
+        'high-priority-notification': vpnProps.highPriorityNotification,
+        'smart-auto-stop': vpnProps.smartAutoStop,
+        'smart-auto-stop-networks': vpnProps.smartAutoStopNetworks,
+        'start-tip': appLocalizations.startVpn,
+        'stop-tip': appLocalizations.stopVpn,
+        if (profile != null)
+          'setup': await buildSetupParams(
+            patchConfig: config.patchClashConfig.copyWith.tun(enable: false),
+            profile: profile,
+            runScript: false,
+          ),
+      });
+      if (recordPath == null && data == _coldStartData) return;
+      _coldStartData = data;
+      await coldStart.syncColdStart(
+        data,
+        scriptProfile: recordPath == null ? null : recordProfile ?? '',
+        scriptPath: recordPath,
+      );
+    } catch (e) {
+      commonPrint.warn('Sync cold start failed: $e', module: 'Service');
+    }
   }
 
   Future<String> getRuntimeConfigContent({
@@ -785,7 +882,7 @@ class GlobalState {
         refresh: refresh,
       );
     } catch (e) {
-      commonPrint.error('Script execution failed: $e');
+      commonPrint.error('Execution failed: $e', module: 'Script');
       showNotifier('${appLocalizations.profileParseErrorDesc}: $e');
       if (!managed) return '';
       if (ManagedScript.syncedVersion(config.managedProps) != null) {
@@ -807,9 +904,7 @@ class GlobalState {
       '$relayPath${separator}cache-${profile.id}-managed.json',
     );
     if (!await cacheFile.exists()) return '';
-    final file = File(
-      '$relayPath${separator}scripted-${DateTime.now().microsecondsSinceEpoch}.json',
-    );
+    final file = File('$relayPath${separator}scripted-$_nextRelayStamp.json');
     await cacheFile.copy(file.path);
     return file.path;
   }
@@ -823,14 +918,16 @@ class GlobalState {
       );
       return await writeScriptedConfig(profile, fallback, managed: true);
     } catch (e) {
-      commonPrint.error('Bundled managed script execution failed: $e');
+      commonPrint.error('Bundled managed script failed: $e', module: 'Script');
       return '';
     }
   }
 
   Future<void> validateScript(Script script, {required bool managed}) async {
     Profile? profile = config.currentProfile;
-    if (profile == null || profile.bundle != null || !await profile.check()) {
+    if (profile == null ||
+        (profile.bundle != null && (managed || profile.isManaged)) ||
+        !await profile.check()) {
       profile = null;
       for (final item in config.profiles) {
         if (item.bundle == null && await item.check()) {
@@ -840,7 +937,7 @@ class GlobalState {
       }
     }
     if (profile == null) {
-      final stamp = DateTime.now().microsecondsSinceEpoch;
+      final stamp = _nextRelayStamp;
       final relayPath = await appPath.relayPath;
       final separator = Platform.pathSeparator;
       final input = File('$relayPath${separator}validate-in-$stamp.json');
@@ -908,15 +1005,21 @@ class GlobalState {
     Profile profile,
     Script script, {
     bool managed = false,
+    bool expandProviders = false,
     bool refresh = false,
     bool cache = true,
   }) async {
-    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final expand = managed || expandProviders;
+    final stamp = _nextRelayStamp;
     final relayPath = await appPath.relayPath;
     final separator = Platform.pathSeparator;
     final file = File('$relayPath${separator}scripted-$stamp.json');
-    final stem =
-        '$relayPath${separator}cache-${profile.id}${managed ? '-managed' : ''}';
+    final suffix = managed
+        ? '-managed'
+        : expand
+        ? '-expanded'
+        : '';
+    final stem = '$relayPath${separator}cache-${profile.id}$suffix';
     return _scriptEvaluateLock.synchronized(() async {
       unawaited(_sweepRelay(relayPath));
       final cacheFile = File('$stem.json');
@@ -931,7 +1034,7 @@ class GlobalState {
       }
       final key = !cache || volatile
           ? null
-          : await _scriptedCacheKey(profile, script, digest, managed: managed);
+          : await _scriptedCacheKey(profile, script, digest, managed: expand);
       final exported = File('$relayPath${separator}profile-$stamp.json');
       try {
         if (!refresh &&
@@ -945,7 +1048,7 @@ class GlobalState {
         await _exportProfileConfig(
           profile,
           exported.path,
-          managed: managed,
+          managed: expand,
           refresh: refresh,
         );
         await JavaScriptRuntimeManager.evaluateScriptFile(
@@ -972,6 +1075,31 @@ class GlobalState {
         }
       }
     });
+  }
+
+  Future<String> writeExpandedConfig(
+    Profile profile, {
+    bool refresh = false,
+  }) async {
+    final relayPath = await appPath.relayPath;
+    final file = File(
+      '$relayPath${Platform.pathSeparator}profile-$_nextRelayStamp.json',
+    );
+    await _scriptEvaluateLock.synchronized(
+      () => _exportProfileConfig(
+        profile,
+        file.path,
+        managed: true,
+        refresh: refresh,
+      ),
+    );
+    return file.path;
+  }
+
+  int get _nextRelayStamp {
+    final now = DateTime.now().microsecondsSinceEpoch;
+    _relayStamp = now > _relayStamp ? now : _relayStamp + 1;
+    return _relayStamp;
   }
 
   Future<void> _sweepRelay(String relayPath) async {
@@ -1011,8 +1139,7 @@ class GlobalState {
     }
     final stat = await profileFile.stat();
     return [
-      packageInfo.version,
-      packageInfo.buildNumber,
+      scriptCacheVersion,
       stat.modified.microsecondsSinceEpoch,
       stat.size,
       profile.ageSecretKey ?? '',
@@ -1026,24 +1153,12 @@ class GlobalState {
     String output, {
     required bool managed,
     required bool refresh,
-  }) async {
-    final providersPath = managed
-        ? await appPath.getProvidersDirPath(profile.id)
-        : null;
-    final handler = clashLibHandler;
-    if (handler != null) {
-      return handler.exportConfig(
-        profile.id,
-        output,
-        ageSecretKey: profile.ageSecretKey,
-        providersPath: providersPath,
-      );
-    }
+  }) {
     return clashCore.exportConfig(
       profile.id,
       output,
       ageSecretKey: profile.ageSecretKey,
-      expandProviders: providersPath != null,
+      expandProviders: managed,
       refresh: refresh,
     );
   }
@@ -1123,7 +1238,7 @@ class GlobalState {
       'global-ua': patchConfig.globalUa,
     };
 
-    final scriptActive = profile.isManaged || _scriptActive(profile);
+    final scriptActive = _groupSwitchesIgnored(profile);
     final overrideData = profile.overrideData;
     final listenPorts = patchConfig.listenPorts;
 
@@ -1200,6 +1315,11 @@ class GlobalState {
         return <String, dynamic>{
           for (final key in _profileSnippetKeys)
             if (decoded.containsKey(key)) key: decoded[key],
+          if (decoded['proxies'] case final List<Object?> proxies)
+            'proxies': [
+              for (final proxy in proxies)
+                if (proxy case {'name': final String name}) name,
+            ],
         };
       });
     } finally {
@@ -1226,26 +1346,19 @@ class GlobalState {
       if (scripted != null) return scripted;
     }
     final ageSecretKey = profile?.ageSecretKey;
-    final disabledGroups = effective && profile != null
+    final disabledGroups =
+        effective && profile != null && !_groupSwitchesIgnored(profile)
         ? [
             for (final entry in profile.groupSwitches.entries)
               if (!entry.value) entry.key,
           ]
         : const <String>[];
-    return await switch (clashLibHandler != null) {
-      true => clashLibHandler!.getConfig(
-        profileId,
-        ageSecretKey: ageSecretKey,
-        disabledGroups: disabledGroups,
-        snippet: true,
-      ),
-      false => clashCore.getConfig(
-        profileId,
-        ageSecretKey: ageSecretKey,
-        disabledGroups: disabledGroups,
-        snippet: true,
-      ),
-    };
+    return await clashCore.getConfig(
+      profileId,
+      ageSecretKey: ageSecretKey,
+      disabledGroups: disabledGroups,
+      snippet: true,
+    );
   }
 }
 
@@ -1265,17 +1378,7 @@ class DashboardRefreshManager {
 
   Future<bool> _isActive() async {
     if (system.isDesktop) {
-      final isPinned = globalState.config.windowProps.isPinned;
-      if (isPinned) return true;
-      final visible = await window?.isVisible;
-      if (visible == false) {
-        return false;
-      }
-      final minimized = await window?.isMinimized ?? false;
-      if (minimized) {
-        return false;
-      }
-      return true;
+      return !globalState.backgroundMode.value;
     }
 
     final lifecycleState = WidgetsBinding.instance.lifecycleState;
@@ -1364,12 +1467,33 @@ class DetectionState {
     return _instance!;
   }
 
+  static String protectedCountryCode([Locale? locale]) {
+    final effective =
+        locale ??
+        utils.getLocaleForString(globalState.config.appSetting.locale) ??
+        PlatformDispatcher.instance.locale;
+    return switch (effective.languageCode.toLowerCase()) {
+      'ja' => 'JP',
+      'ko' => 'KR',
+      'ru' => 'RU',
+      'fa' => 'IR',
+      _ => 'CN',
+    };
+  }
+
+  static IpInfo protectedIpInfo([Locale? locale]) => IpInfo(
+    ip: '10.0.0.108',
+    countryCode: protectedCountryCode(locale),
+    country: 'Protected Mode',
+    asn: 'AS 166188',
+  );
+
   bool get isIpMasked => _isIpMasked;
   IpInfo? get rawIpInfo => _rawIpInfo;
 
   IpInfo? _maskIpInfo(IpInfo? ipInfo) {
     if (ipInfo == null) return null;
-    return _isIpMasked ? ipInfo.copyWith(ip: '*** *** *** ***') : ipInfo;
+    return _isIpMasked ? protectedIpInfo() : ipInfo;
   }
 
   void toggleIpPrivacy() {

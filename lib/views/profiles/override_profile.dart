@@ -3,12 +3,14 @@ import 'dart:async';
 import 'package:why_box/common/common.dart';
 import 'package:why_box/enum/enum.dart';
 import 'package:why_box/models/models.dart';
+import 'package:why_box/pages/toolbox/common.dart' show ToolNote;
 import 'package:why_box/providers/providers.dart';
 import 'package:why_box/state.dart';
 import 'package:why_box/views/access.dart';
 import 'package:why_box/widgets/widgets.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -52,6 +54,11 @@ class _OverrideProfileViewState extends State<OverrideProfileView> {
                 overrideData: overrideData,
                 managed: managed,
                 sharedRules: {for (final rule in sharedRules) rule.id},
+                nodes: globalState.appController.ruleNodeTargets(
+                  widget.profileId,
+                  snippet,
+                  managed: managed,
+                ),
               ),
             );
       });
@@ -836,32 +843,37 @@ class AddRuleDialog extends StatefulWidget {
   final ClashConfigSnippet snippet;
   final Rule? rule;
   final bool? shared;
+  final Metadata? metadata;
+  final List<String> nodes;
 
   const AddRuleDialog({
     super.key,
     required this.snippet,
     this.rule,
     this.shared,
+    this.metadata,
+    this.nodes = const [],
   });
 
   @override
   State<AddRuleDialog> createState() => _AddRuleDialogState();
 }
 
-class _AddRuleDialogState extends State<AddRuleDialog> {
+class _AddRuleDialogState extends State<AddRuleDialog>
+    with TickerProviderStateMixin {
   late RuleAction _ruleAction;
-  late final List<RuleAction> _ruleActions = [
-    if (system.isAndroid) RuleAction.PROCESS_NAME,
-    ...RuleAction.values.where(
-      (item) => !system.isAndroid || item != RuleAction.PROCESS_NAME,
-    ),
-  ];
+  List<RuleAction> _actions = [];
+  TabController? _tabController;
+  String _seed = '';
+  final _edits = <String, String>{};
+  double _extraHeight = 0;
   final _ruleTargetController = TextEditingController();
   final _contentController = TextEditingController();
   final _ruleProviderController = TextEditingController();
   final _subRuleController = TextEditingController();
   bool _noResolve = false;
   bool _src = false;
+  List<String> _packages = [];
   late bool _shared = widget.shared ?? false;
   List<String> _targetItems = [];
   List<String> _ruleProviderItems = [];
@@ -870,8 +882,8 @@ class _AddRuleDialogState extends State<AddRuleDialog> {
 
   @override
   void initState() {
-    _initState();
     super.initState();
+    _initState();
   }
 
   void _initState() {
@@ -879,6 +891,7 @@ class _AddRuleDialogState extends State<AddRuleDialog> {
       ...widget.snippet.proxyGroups
           .map((item) => item.name)
           .where((name) => name != 'GLOBAL'),
+      ...widget.nodes,
       ...RuleTarget.values.map((item) => item.name),
     ];
     _ruleProviderItems = [
@@ -888,16 +901,26 @@ class _AddRuleDialogState extends State<AddRuleDialog> {
     final currentRule = widget.rule;
     if (currentRule != null) {
       final parsedRule = ParsedRule.parseString(currentRule.value);
-      _ruleAction = parsedRule.ruleAction;
+      _ruleAction = parsedRule.ruleAction == RuleAction.IP_CIDR6
+          ? RuleAction.IP_CIDR
+          : parsedRule.ruleAction;
       _contentController.text = parsedRule.content ?? '';
       _ruleTargetController.text = parsedRule.ruleTarget ?? '';
       _ruleProviderController.text = parsedRule.ruleProvider ?? '';
       _subRuleController.text = parsedRule.subRule ?? '';
       _noResolve = parsedRule.noResolve;
       _src = parsedRule.src;
+      _syncTabs();
       return;
     }
-    _ruleAction = _ruleActions.first;
+    final metadata = widget.metadata;
+    _ruleAction = switch (metadata) {
+      null when system.isAndroid => RuleAction.PROCESS_NAME,
+      Metadata(host: '', sniffHost: '') => RuleAction.IP_CIDR,
+      _ => RuleAction.DOMAIN_SUFFIX,
+    };
+    _applySeed();
+    _syncTabs();
     if (_targetItems.isNotEmpty) {
       _ruleTargetController.text = _targetItems.first;
     }
@@ -919,6 +942,7 @@ class _AddRuleDialogState extends State<AddRuleDialog> {
 
   @override
   void dispose() {
+    _tabController?.dispose();
     _ruleTargetController.dispose();
     _contentController.dispose();
     _ruleProviderController.dispose();
@@ -926,28 +950,121 @@ class _AddRuleDialogState extends State<AddRuleDialog> {
     super.dispose();
   }
 
+  void _syncTabs() {
+    _actions = [
+      for (final action in _ruleAction.category.actions)
+        if (action.isSupported || action == _ruleAction) action,
+    ];
+    _tabController?.dispose();
+    _tabController = TabController(
+      length: _actions.length,
+      initialIndex: _actions.indexOf(_ruleAction),
+      vsync: this,
+    )..addListener(_onTabChanged);
+  }
+
+  void _onTabChanged() {
+    final index = _tabController?.index;
+    if (index == null || _actions[index] == _ruleAction) return;
+    setState(() {
+      _ruleAction = _actions[index];
+      _applySeed();
+    });
+  }
+
+  void _onCategoryChanged(RuleCategory category) {
+    if (category == _ruleAction.category) return;
+    setState(() {
+      _ruleAction = category.actions.firstWhere((item) => item.isSupported);
+      _applySeed();
+      _syncTabs();
+    });
+  }
+
+  void _applySeed() {
+    final text = _contentController.text;
+    if (text == _seed) {
+      _edits.remove(_seed);
+    } else {
+      _edits[_seed] = text;
+    }
+    final seed = _seedOf(_ruleAction);
+    _contentController.text = _edits[seed] ?? seed;
+    _seed = seed;
+  }
+
+  String _seedOf(RuleAction action) {
+    final metadata = widget.metadata;
+    if (metadata == null) return '';
+    String cidr(String ip) =>
+        ip.isEmpty ? '' : '$ip/${ip.contains(':') ? 128 : 32}';
+    return switch (action) {
+      RuleAction.DOMAIN ||
+      RuleAction.DOMAIN_SUFFIX ||
+      RuleAction.DOMAIN_KEYWORD ||
+      RuleAction.DOMAIN_WILDCARD ||
+      RuleAction.DOMAIN_REGEX =>
+        metadata.host.isNotEmpty ? metadata.host : metadata.sniffHost,
+      RuleAction.IP_CIDR ||
+      RuleAction.IP_SUFFIX => cidr(metadata.destinationIP),
+      RuleAction.SRC_IP_CIDR ||
+      RuleAction.SRC_IP_SUFFIX => cidr(metadata.sourceIP),
+      RuleAction.IP_ASN => metadata.destinationIPASN.split(' ').first,
+      RuleAction.SRC_IP_ASN => metadata.sourceIPASN.split(' ').first,
+      RuleAction.GEOIP =>
+        metadata.destinationGeoIP.firstOrNull?.toUpperCase() ?? '',
+      RuleAction.SRC_GEOIP =>
+        metadata.sourceGeoIP.firstOrNull?.toUpperCase() ?? '',
+      RuleAction.PROCESS_NAME ||
+      RuleAction.PROCESS_NAME_WILDCARD ||
+      RuleAction.PROCESS_NAME_REGEX => metadata.process,
+      RuleAction.PROCESS_PATH ||
+      RuleAction.PROCESS_PATH_WILDCARD ||
+      RuleAction.PROCESS_PATH_REGEX => metadata.processPath,
+      RuleAction.UID => metadata.uid == 0 ? '' : '${metadata.uid}',
+      RuleAction.DST_PORT => metadata.destinationPort,
+      RuleAction.SRC_PORT => metadata.sourcePort,
+      RuleAction.NETWORK => metadata.network,
+      RuleAction.IN_PORT => metadata.inboundPort,
+      RuleAction.IN_TYPE => metadata.type,
+      RuleAction.IN_NAME => metadata.inboundName,
+      RuleAction.IN_USER => metadata.inboundUser,
+      _ => '',
+    };
+  }
+
   Future<void> _handleSubmit() async {
     final res = _formKey.currentState?.validate();
     if (res == false) {
       return;
     }
-    final parsedRule = ParsedRule(
+    final text = _contentController.text;
+    final contents = _multiPackage
+        ? [..._packages, if (text.isNotEmpty) text]
+        : [text];
+    String valueOf(String content) => ParsedRule(
       ruleAction: _ruleAction,
-      content: _contentController.text,
+      content: content,
       ruleProvider: _ruleProviderController.text,
       ruleTarget: _ruleTargetController.text,
       subRule: _subRuleController.text,
       noResolve: _noResolve,
       src: _src,
-    );
+    ).value;
     final targetRule = widget.rule;
-    final rule = targetRule != null
-        ? targetRule.copyWith(value: parsedRule.value)
-        : Rule.value(parsedRule.value);
+    final rules = [
+      for (final (index, content) in contents.indexed)
+        index == 0 && targetRule != null
+            ? targetRule.copyWith(value: valueOf(content))
+            : Rule.value(valueOf(content)),
+    ];
     await context.dismissKeyboard();
     if (!mounted) return;
-    Navigator.of(context).pop((rule: rule, shared: _shared));
+    Navigator.of(context).pop((rules: rules, shared: _shared));
   }
+
+  bool get _multiPackage =>
+      system.isAndroid && _ruleAction == RuleAction.PROCESS_NAME;
 
   Future<void> _pick({
     required String title,
@@ -974,25 +1091,43 @@ class _AddRuleDialogState extends State<AddRuleDialog> {
     final selected = await showPackagePicker(context);
     if (selected == null || !mounted) return;
     setState(() {
-      _contentController.text = selected;
+      final text = _contentController.text.trim();
+      if (text.isEmpty && _packages.isEmpty) {
+        _contentController.text = selected;
+        return;
+      }
+      _packages = {..._packages, if (text.isNotEmpty) text, selected}.toList();
+      _contentController.clear();
     });
   }
 
-  Future<void> _pickRuleAction() async {
-    await context.dismissKeyboard();
-    if (!mounted) return;
-    final selected = await globalState.showAdaptiveSheet<RuleAction>(
-      child: OptionsDialog<RuleAction>(
-        title: appLocalizations.ruleName,
-        options: _ruleActions,
-        textBuilder: (item) => item.value,
-        value: _ruleAction,
+  Widget _buildPackages(double maxWidth) {
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: maxWidth),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.only(left: 12, right: 4),
+        child: Row(
+          spacing: 6,
+          children: [
+            for (final package in _packages)
+              Tooltip(
+                message: package,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => setState(() {
+                    _packages = [
+                      for (final item in _packages)
+                        if (item != package) item,
+                    ];
+                  }),
+                  child: PackageIcon(packageName: package, size: 32),
+                ),
+              ),
+          ],
+        ),
       ),
     );
-    if (selected == null || !mounted) return;
-    setState(() {
-      _ruleAction = selected;
-    });
   }
 
   Widget _buildPicker({
@@ -1032,6 +1167,7 @@ class _AddRuleDialogState extends State<AddRuleDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final tabController = _tabController;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) async {
@@ -1050,88 +1186,145 @@ class _AddRuleDialogState extends State<AddRuleDialog> {
             child: Text(appLocalizations.confirm),
           ),
         ],
-        child: Form(
-          key: _formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: 16,
-            children: [
-              _PickerField(
-                label: appLocalizations.ruleName,
-                value: _ruleAction.value,
-                onTap: _pickRuleAction,
-              ),
-              if (_ruleAction == RuleAction.RULE_SET)
-                _buildPicker(
-                  label: appLocalizations.ruleProviders,
-                  options: _ruleProviderItems,
-                  controller: _ruleProviderController,
-                )
-              else if (_ruleAction != RuleAction.MATCH)
-                TextFormField(
-                  controller: _contentController,
-                  maxLines: 1,
-                  textInputAction: TextInputAction.next,
-                  decoration: InputDecoration(
-                    labelText: appLocalizations.content,
-                    suffixIcon:
-                        system.isAndroid &&
-                            _ruleAction == RuleAction.PROCESS_NAME
-                        ? IconButton(
-                            icon: const AppIcon(Icons.add),
-                            onPressed: _pickPackage,
-                          )
-                        : null,
-                  ),
-                  validator: (_) {
-                    if (_contentController.text.isEmpty) {
-                      return appLocalizations.emptyTip(
-                        appLocalizations.content,
-                      );
-                    }
-                    return null;
-                  },
-                ),
-              if (_ruleAction == RuleAction.SUB_RULE)
-                _buildPicker(
-                  label: appLocalizations.subRule,
-                  options: _subRuleItems,
-                  controller: _subRuleController,
-                )
-              else
-                _buildPicker(
-                  label: appLocalizations.ruleTarget,
-                  options: _targetItems,
-                  controller: _ruleTargetController,
-                ),
-              if (_ruleAction.hasParams)
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    _buildFlag(
-                      appLocalizations.sourceIp,
-                      _src,
-                      (value) => setState(() => _src = value),
-                    ),
-                    _buildFlag(
-                      appLocalizations.noResolve,
-                      _noResolve,
-                      (value) => setState(() => _noResolve = value),
-                    ),
+        child: AnimatedPadding(
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          padding: EdgeInsets.only(
+            bottom: isInBottomSheet(context) ? _extraHeight : 0,
+          ),
+          child: Form(
+            key: _formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 16,
+              children: [
+                SegmentButtonGroup<RuleCategory>(
+                  options: [
+                    for (final category in RuleCategory.values)
+                      SegmentOption(value: category, label: category.label),
                   ],
+                  selected: _ruleAction.category,
+                  onSelected: _onCategoryChanged,
                 ),
-              if (widget.shared != null)
-                ListItem.switchItem(
-                  padding: EdgeInsets.zero,
-                  title: Text(appLocalizations.applyToAllManaged),
-                  delegate: SwitchDelegate(
-                    value: _shared,
-                    onChanged: (value) => setState(() => _shared = value),
+                if (tabController != null)
+                  GroupTabBar(
+                    controller: tabController,
+                    labels: [for (final action in _actions) action.label],
+                    expandable: true,
+                    onExtraHeight: (value) =>
+                        setState(() => _extraHeight = value),
                   ),
+                ToolNote(
+                  icon: Icons.info_outline_rounded,
+                  text: '${_ruleAction.value} · ${_ruleAction.desc}',
                 ),
-            ],
+                if (_ruleAction == RuleAction.RULE_SET)
+                  _buildPicker(
+                    label: appLocalizations.ruleProviders,
+                    options: _ruleProviderItems,
+                    controller: _ruleProviderController,
+                  )
+                else if (_ruleAction != RuleAction.MATCH)
+                  LayoutBuilder(
+                    builder: (_, constraints) => TvTextField(
+                      builder: (tv) => TextFormField(
+                        focusNode: tv.focusNode,
+                        readOnly: tv.readOnly,
+                        showCursor: tv.showCursor,
+                        controller: _contentController,
+                        maxLines: 1,
+                        textInputAction: TextInputAction.next,
+                        decoration: InputDecoration(
+                          labelText: appLocalizations.content,
+                          floatingLabelBehavior:
+                              _multiPackage && _packages.isNotEmpty
+                              ? FloatingLabelBehavior.always
+                              : null,
+                          prefixIcon: _multiPackage && _packages.isNotEmpty
+                              ? _buildPackages(constraints.maxWidth - 120)
+                              : null,
+                          suffixIcon: _multiPackage
+                              ? IconButton(
+                                  icon: const AppIcon(Icons.add),
+                                  onPressed: _pickPackage,
+                                )
+                              : null,
+                        ),
+                        validator: (_) {
+                          if (_contentController.text.isEmpty &&
+                              !(_multiPackage && _packages.isNotEmpty)) {
+                            return appLocalizations.emptyTip(
+                              appLocalizations.content,
+                            );
+                          }
+                          return null;
+                        },
+                      ),
+                    ),
+                  ),
+                if (_ruleAction == RuleAction.SUB_RULE)
+                  _buildPicker(
+                    label: appLocalizations.subRule,
+                    options: _subRuleItems,
+                    controller: _subRuleController,
+                  )
+                else
+                  _buildPicker(
+                    label: appLocalizations.ruleTarget,
+                    options: _targetItems,
+                    controller: _ruleTargetController,
+                  ),
+                if (_ruleAction.hasParams)
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      _buildFlag(
+                        appLocalizations.sourceIp,
+                        _src,
+                        (value) => setState(() => _src = value),
+                      ),
+                      _buildFlag(
+                        appLocalizations.noResolve,
+                        _noResolve,
+                        (value) => setState(() => _noResolve = value),
+                      ),
+                    ],
+                  ),
+                if (widget.shared != null)
+                  Material(
+                    type: MaterialType.transparency,
+                    child: ListItem.switchItem(
+                      padding: EdgeInsets.zero,
+                      title: Row(
+                        children: [
+                          Flexible(
+                            child: Text(appLocalizations.applyToAllManaged),
+                          ),
+                          Tooltip(
+                            message: appLocalizations.applyToAllManagedDesc,
+                            triggerMode: TooltipTriggerMode.tap,
+                            showDuration: const Duration(seconds: 5),
+                            child: Padding(
+                              padding: const EdgeInsets.all(4),
+                              child: AppIcon(
+                                Icons.info_outline_rounded,
+                                size: 15,
+                                color: context.colorScheme.outline,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      delegate: SwitchDelegate(
+                        value: _shared,
+                        onChanged: (value) => setState(() => _shared = value),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),

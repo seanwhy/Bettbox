@@ -82,7 +82,6 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
         private const val VPN_PERMISSION_REQUEST_CODE = 1001
         private const val NOTIFICATION_PERMISSION_REQUEST_CODE = 1002
         private const val LOCAL_NETWORK_PERMISSION_REQUEST_CODE = 1003
-        private const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
         private const val CACHE_MAX_FILES = 500
         private const val PNG_MAGIC_SIZE = 8
 
@@ -138,6 +137,7 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
 
     private var isBlockNotification = false
     private var isBlockLocalNetwork = false
+    private var localNetworkResult: MethodChannel.Result? = null
     private var isActivityAttached = false
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
@@ -309,6 +309,9 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
             "hasCameraPermission" -> {
                 result.success(hasCameraPermission())
             }
+            "requestLocalNetworkPermission" -> {
+                requestLocalNetworkPermission(result)
+            }
             "openAppSettings" -> {
                 openAppSettings()
                 result.success(true)
@@ -326,6 +329,14 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
             }
             "isAndroidTV" -> {
                 result.success(isAndroidTV())
+            }
+            "getAndroidId" -> {
+                result.success(
+                    Settings.Secure.getString(
+                        WhyBoxApplication.getAppContext().contentResolver,
+                        Settings.Secure.ANDROID_ID,
+                    )
+                )
             }
             "openFcmDiagnostics" -> {
                 result.success(openFcmDiagnostics())
@@ -557,10 +568,12 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
     }
 
     private fun requestLocalNetworkPermission() {
-        if (Build.VERSION.SDK_INT < 37 || isBlockLocalNetwork) return
-        val activity = activityRef?.get() ?: return
-        if (ContextCompat.checkSelfPermission(activity, LOCAL_NETWORK_PERMISSION) == PackageManager.PERMISSION_GRANTED) return
-        ActivityCompat.requestPermissions(activity, arrayOf(LOCAL_NETWORK_PERMISSION), LOCAL_NETWORK_PERMISSION_REQUEST_CODE)
+        // ACCESS_LOCAL_NETWORK stays undeclared so Android 17 grants implicit
+        // local-network access. Requesting it here would fail or prompt.
+    }
+
+    private fun requestLocalNetworkPermission(result: MethodChannel.Result) {
+        result.success(true)
     }
 
     suspend fun getText(text: String): String? = withContext(Dispatchers.Default) {
@@ -636,12 +649,13 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
         activityRef = null
         cachedTaskId = null
         isActivityAttached = false
+        localNetworkResult?.success(false)
+        localNetworkResult = null
     }
 
     private fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (!isActivityAttached) return false
         if (requestCode == VPN_PERMISSION_REQUEST_CODE && resultCode == FlutterActivity.RESULT_OK) {
-            GlobalState.initServiceEngine()
             vpnCallBack?.invoke()
         } else if (requestCode == VPN_PERMISSION_REQUEST_CODE) {
             ServicePlugin.notifyVpnStartFailed()
@@ -656,7 +670,11 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
                 isBlockNotification = true
                 requestLocalNetworkPermission()
             }
-            LOCAL_NETWORK_PERMISSION_REQUEST_CODE -> isBlockLocalNetwork = true
+            LOCAL_NETWORK_PERMISSION_REQUEST_CODE -> {
+                isBlockLocalNetwork = true
+                localNetworkResult?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+                localNetworkResult = null
+            }
         }
         return true
     }
